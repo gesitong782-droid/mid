@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>权力让渡 - 固定几何</title>
+    <!-- 依赖库 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.4.2/p5.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@100;400&display=swap');
+        body { margin: 0; overflow: hidden; background: #fff; font-family: 'JetBrains Mono', monospace; }
+        canvas { display: block; }
+        #setup-screen {
+            position: fixed; inset: 0; background: #fff; z-index: 100;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+        }
+        .stats-overlay {
+            position: fixed; inset: 0; pointer-events: none; padding: 40px;
+            display: flex; flex-direction: column; justify-content: space-between;
+            z-index: 10; color: rgba(0,0,0,0.4); text-transform: uppercase; letter-spacing: 2px; font-size: 10px;
+        }
+        .loader {
+            border: 1px solid #eee; border-top: 1px solid #000;
+            border-radius: 50%; width: 20px; height: 20px; animation: spin 1s linear infinite;
+        }
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <div id="setup-screen">
+        <div class="loader mb-4"></div>
+        <button id="start-btn" class="px-8 py-2 border border-black/20 hover:bg-black hover:text-white transition-all text-[10px] tracking-widest">
+            INITIALIZE_STATIC_CORE
+        </button>
+    </div>
+
+    <div class="stats-overlay" id="ui-layer">
+        <div class="flex justify-between">
+            <div>
+                <div>CORE: PERSISTENT_GEOM_v1</div>
+                <div>SYNC: <span id="sync-val">100</span>%</div>
+            </div>
+            <div class="text-right">
+                <div id="timer-val" class="text-lg font-bold">0.000</div>
+                <div id="eye-status">SCANNING...</div>
+            </div>
+        </div>
+        <div class="flex justify-between items-end">
+            <div>OBJECT_SCALE: LOCKED</div>
+            <div id="warning" class="text-red-500 opacity-0">DENSITY_OVERFLOW</div>
+        </div>
+    </div>
+
+    <video class="input_video" style="display:none;" playsinline></video>
+
+    <script>
+        let lastBlinkTime = Date.now();
+        let globalSync = 1.0;
+        let eyeClosed = false;
+        let isStarted = false;
+
+        // p5.js 核心变量
+        let vertices = [];
+        let x_c = 0;
+        const CLEAR_LIMIT = 4.0; 
+        const DECAY_LIMIT = 12.0; 
+
+        // --- p5.js 逻辑 ---
+        window.setup = function() {
+            let cnv = createCanvas(windowWidth, windowHeight, WEBGL);
+            cnv.style('display', 'block');
+            generateRandomShape(); // 仅在此生成一次，之后不再改变
+            background(255);
+        };
+
+        window.draw = function() {
+            if (!isStarted) return;
+
+            // 1. 同步率逻辑保持不变
+            const now = Date.now();
+            const interval = (now - lastBlinkTime) / 1000;
+            let targetSync = 1.0;
+            if (interval > CLEAR_LIMIT) {
+                targetSync = Math.max(0, 1.0 - (interval - CLEAR_LIMIT) / (DECAY_LIMIT - CLEAR_LIMIT));
+            }
+            globalSync += (targetSync - globalSync) * 0.05;
+
+            // 2. 背景演变
+            let bgCol = lerpColor(color(255), color(0), 1 - globalSync);
+            background(bgCol);
+
+            // 3. 视觉大小锁定：不再使用 orbitControl()
+            // 使用自动旋转替代手动交互，确保大小一致
+            let rotationSpeed = millis() / 2000;
+            rotateY(rotationSpeed * 0.5);
+            rotateX(rotationSpeed * 0.2);
+
+            // 4. 背景扫描线
+            push();
+            stroke(globalSync < 0.5 ? 60 : 220, 40);
+            translate(-width/2, -height/2);
+            line(x_c, 0, x_c, height);
+            x_c = (x_c + 4) % width;
+            pop();
+
+            // 5. 渲染核心形状
+            renderCore(globalSync, interval);
+
+            // 6. UI 更新
+            updateUI(globalSync, interval);
+        };
+
+        function generateRandomShape() {
+            vertices = [];
+            let vertexCount = 180; // 固定顶点数
+            for (let i = 0; i < vertexCount; i++) {
+                let angle = random(TWO_PI);
+                let phi = random(PI);
+                // 固定半径范围，确保视觉大小恒定
+                let r = 200; 
+                let x = r * sin(phi) * cos(angle);
+                let y = r * sin(phi) * sin(angle);
+                let z = r * cos(phi);
+                vertices.push(createVector(x, y, z));
+            }
+        }
+
+        function renderCore(sync, time) {
+            let strokeAlpha = map(sync, 1, 0, 30, 200);
+            let strokeCol = lerpColor(color(0, 40), color(255, strokeAlpha), 1 - sync);
+            
+            stroke(strokeCol);
+            noFill();
+
+            // 线条粗细随同步率轻微变化，但不改变整体包围盒大小
+            strokeWeight(map(sync, 1, 0, 0.5, 1.5));
+
+            beginShape();
+            for (let v of vertices) {
+                // 只有细微的坐标抖动，不改变整体缩放
+                let jitter = (1 - sync) * 5; 
+                vertex(v.x + random(-jitter, jitter), 
+                       v.y + random(-jitter, jitter), 
+                       v.z + random(-jitter, jitter));
+            }
+            endShape(CLOSE);
+
+            // 极低同步下的虚空计时
+            if (sync < 0.05) {
+                push();
+                fill(255);
+                noStroke();
+                textAlign(CENTER);
+                textSize(32);
+                text(time.toFixed(3), 0, 0);
+                pop();
+            }
+        }
+
+        function updateUI(sync, interval) {
+            document.getElementById('sync-val').innerText = Math.round(sync * 100);
+            document.getElementById('timer-val').innerText = interval.toFixed(3);
+            document.getElementById('ui-layer').style.color = sync < 0.5 ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.4)';
+            document.getElementById('warning').style.opacity = sync < 0.1 ? '1' : '0';
+        }
+
+        function windowResized() {
+            resizeCanvas(windowWidth, windowHeight);
+        }
+
+        // --- 眨眼检测 ---
+        function onResults(results) {
+            const statusEl = document.getElementById("eye-status");
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                statusEl.innerText = "LOCKED";
+                const landmarks = results.multiFaceLandmarks[0];
+                const getDist = (p1, p2) => Math.sqrt(Math.pow(p1.x-p2.x,2) + Math.pow(p1.y-p2.y,2));
+                const ear = (i) => getDist(landmarks[i[2]], landmarks[i[3]]) / getDist(landmarks[i[0]], landmarks[i[1]]);
+                
+                const avgEAR = (ear([33, 133, 159, 145]) + ear([362, 263, 386, 374])) / 2;
+
+                if (avgEAR < 0.25) {
+                    if (!eyeClosed) {
+                        eyeClosed = true;
+                        handleBlink();
+                    }
+                } else {
+                    eyeClosed = false;
+                }
+            } else {
+                statusEl.innerText = "LOST";
+            }
+        }
+
+        function handleBlink() {
+            lastBlinkTime = Date.now();
+            // 已取消 generateRandomShape()，结构保持不变
+        }
+
+        // --- 初始化 ---
+        const faceMesh = new FaceMesh({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+        faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+        faceMesh.onResults(onResults);
+
+        const videoElement = document.getElementsByClassName('input_video')[0];
+        const camera = new Camera(videoElement, {
+            onFrame: async () => { await faceMesh.send({image: videoElement}); },
+            width: 640, height: 480
+        });
+
+        document.getElementById('start-btn').onclick = () => {
+            isStarted = true;
+            document.getElementById('setup-screen').style.opacity = "0";
+            setTimeout(() => document.getElementById('setup-screen').style.display = 'none', 500);
+            camera.start();
+        };
+
+        // 鼠标点击作为眨眼的后备手动操作
+        window.mousePressed = () => {
+            if (isStarted) handleBlink();
+        }
+    </script>
+</body>
+</html>
